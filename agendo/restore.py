@@ -91,7 +91,8 @@ def _fetch_current_row(
     conn: psycopg.Connection, table_name: str, pk: dict[str, Any]
 ) -> dict[str, Any] | None:
     where_sql, where_vals = _where_pk(pk)
-    query = sql.SQL("SELECT to_jsonb(t) AS row_json FROM {} t WHERE {}").format(
+    # Wait for in-flight writers and hold the checked row until undo commits.
+    query = sql.SQL("SELECT to_jsonb(t) AS row_json FROM {} t WHERE {} FOR UPDATE").format(
         sql.Identifier(table_name),
         where_sql,
     )

@@ -14,7 +14,9 @@ pip install agendo
 
 ## 5-Minute Quickstart
 
-Start a plain Postgres 16 container (no demo seed data):
+Use a fresh, disposable Postgres 16 database for each run. Both examples install
+Agendo's schema and create `orders`. If `orders` already exists, PostgreSQL
+stops the example and preserves the table.
 
 ```bash
 docker run -d --name agendo-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16-alpine
@@ -27,7 +29,7 @@ Run the quickstart from this repo:
 python examples/quickstart.py
 ```
 
-Or copy this script into your own project after `pip install agendo`:
+Alternatively, run this script after `pip install agendo`:
 
 ```python
 import agendo
@@ -37,7 +39,7 @@ with agendo.get_connection() as conn:
 
     with conn.transaction():
         conn.execute("SELECT set_config('agendo.is_restoring', 'true', true)")
-        conn.execute("DROP TABLE IF EXISTS orders")
+        # Use a disposable database. CREATE fails if orders already exists.
         conn.execute(
             """
             CREATE TABLE orders (
@@ -200,7 +202,8 @@ This repository also includes an example in `demo/` where an agent diagnoses an 
    python -m demo.run_demo --no-revert
    ```
 
-5. Run the test suite:
+5. Run the test suite only on a disposable database. The fixtures drop and
+   recreate tables. If you ran the quickstart, use a fresh database for tests.
    ```bash
    pytest -v
    ```
