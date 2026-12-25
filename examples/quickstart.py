@@ -3,6 +3,7 @@
 Requires only a running Postgres 16 database (no ESP32 bench, no Gemini key,
 and no demo seed data).
 
+Use a fresh disposable database. CREATE TABLE refuses to replace existing orders.
 Start plain Postgres 16:
     docker run -d --name agendo-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16-alpine
     export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres
@@ -42,7 +43,6 @@ def main() -> None:
         #    with capture suppressed so setup writes do not pollute the action log.
         with conn.transaction():
             conn.execute("SELECT set_config('agendo.is_restoring', 'true', true)")
-            conn.execute("DROP TABLE IF EXISTS orders")
             conn.execute(
                 """
                 CREATE TABLE orders (

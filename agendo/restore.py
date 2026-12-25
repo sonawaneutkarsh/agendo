@@ -91,7 +91,8 @@ def _fetch_current_row(
     conn: psycopg.Connection, table_name: str, pk: dict[str, Any]
 ) -> dict[str, Any] | None:
     where_sql, where_vals = _where_pk(pk)
-    query = sql.SQL("SELECT to_jsonb(t) AS row_json FROM {} t WHERE {}").format(
+    # Wait for in-flight writers and hold the checked row until undo commits.
+    query = sql.SQL("SELECT to_jsonb(t) AS row_json FROM {} t WHERE {} FOR UPDATE").format(
         sql.Identifier(table_name),
         where_sql,
     )
@@ -149,49 +150,51 @@ def restore_action(
     t0 = time.perf_counter()
 
     def _run(c: psycopg.Connection) -> dict[str, Any]:
-        with c.cursor(row_factory=dict_row) as cur:
-            action = cur.execute(
-                """
-                SELECT action_id::text AS action_id, agent_name, description, status
-                FROM agendo_actions
-                WHERE action_id = %s::uuid
-                """,
-                (action_id,),
-            ).fetchone()
-            if action is None:
-                raise ActionNotFoundError(f"Action {action_id} not found")
-
-            # Idempotency: second undo is a clean no-op
-            if action["status"] == "reverted":
-                return {
-                    "status": "already_reverted",
-                    "action_id": action_id,
-                    "restored_rows": [],
-                    "revert_notice": f"REVERT NOTICE: Action {action_id} was already reverted.",
-                    "hook_results": [],
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
-                }
-
-            # Reverse chronological seq order ensures FK-safe undo:
-            # - DELETE undo restores parent rows before child rows
-            # - INSERT undo deletes child rows before parent rows
-            diffs = list(
-                cur.execute(
-                    """
-                    SELECT id, seq, table_name, pk, op, old_row, new_row
-                    FROM agendo_row_diffs
-                    WHERE action_id = %s::uuid
-                    ORDER BY seq DESC
-                    """,
-                    (action_id,),
-                ).fetchall()
-            )
-
         restored_rows: list[dict[str, Any]] = []
         hook_results: list[Any] = []
 
         try:
             with c.transaction():
+                # Serialize retries before checking status or reading the action's diffs.
+                with c.cursor(row_factory=dict_row) as cur:
+                    action = cur.execute(
+                        """
+                        SELECT action_id::text AS action_id, agent_name, description, status
+                        FROM agendo_actions
+                        WHERE action_id = %s::uuid
+                        FOR UPDATE
+                        """,
+                        (action_id,),
+                    ).fetchone()
+                    if action is None:
+                        raise ActionNotFoundError(f"Action {action_id} not found")
+
+                    # Idempotency: second undo is a clean no-op
+                    if action["status"] == "reverted":
+                        return {
+                            "status": "already_reverted",
+                            "action_id": action_id,
+                            "restored_rows": [],
+                            "revert_notice": f"REVERT NOTICE: Action {action_id} was already reverted.",
+                            "hook_results": [],
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                        }
+
+                    # Reverse chronological seq order ensures FK-safe undo:
+                    # - DELETE undo restores parent rows before child rows
+                    # - INSERT undo deletes child rows before parent rows
+                    diffs = list(
+                        cur.execute(
+                            """
+                            SELECT id, seq, table_name, pk, op, old_row, new_row
+                            FROM agendo_row_diffs
+                            WHERE action_id = %s::uuid
+                            ORDER BY seq DESC
+                            """,
+                            (action_id,),
+                        ).fetchall()
+                    )
+
                 # Suppress trigger capture during restore
                 c.execute("SELECT set_config('agendo.is_restoring', 'true', true)")
 
@@ -334,7 +337,8 @@ def restore_action(
             # Persist conflict status in a fresh transaction after rollback
             with c.transaction():
                 c.execute(
-                    "UPDATE agendo_actions SET status = 'conflict' WHERE action_id = %s::uuid",
+                    "UPDATE agendo_actions SET status = 'conflict' "
+                    "WHERE action_id = %s::uuid AND status <> 'reverted'",
                     (action_id,),
                 )
             raise
