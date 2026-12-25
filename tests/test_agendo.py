@@ -164,6 +164,34 @@ def test_3_conflict_guard():
     assert body["three_way_diff"]["current"]["voltage_mv"] == 3000
 
 
+def wait_for_blocked_undo(observer, writer):
+    deadline = time.monotonic() + 5
+    while not observer.execute(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity "
+        "WHERE %s = ANY(pg_blocking_pids(pid))) AS blocked",
+        (writer.info.backend_pid,),
+    ).fetchone()["blocked"]:
+        assert time.monotonic() < deadline, "Undo never waited for the writer"
+        time.sleep(0.01)
+
+
+def test_concurrent_undo_is_idempotent():
+    action = execute_write("UPDATE pin_configs SET voltage_mv = 2500 WHERE gpio_pin = 12")
+    with (
+        get_connection() as writer,
+        get_connection() as observer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        with writer.transaction():
+            first = restore_action(action["action_id"], conn=writer)
+            assert first["status"] == "reverted"
+            second = pool.submit(restore_action, action["action_id"])
+            wait_for_blocked_undo(observer, writer)
+
+        assert second.result(timeout=5)["status"] == "already_reverted"
+        assert restore_action(action["action_id"])["status"] == "already_reverted"
+
+
 def test_undo_conflicts_with_concurrent_order_shipment():
     with (
         get_connection() as writer,
@@ -181,14 +209,7 @@ def test_undo_conflicts_with_concurrent_order_shipment():
             undo = pool.submit(client.post, f"/actions/{action['action_id']}/undo")
 
             # Commit only once undo is waiting on this transaction's row lock.
-            deadline = time.monotonic() + 5
-            while not observer.execute(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity "
-                "WHERE %s = ANY(pg_blocking_pids(pid))) AS blocked",
-                (writer.info.backend_pid,),
-            ).fetchone()["blocked"]:
-                assert time.monotonic() < deadline, "Undo never waited for the shipment"
-                time.sleep(0.01)
+            wait_for_blocked_undo(observer, writer)
 
         response = undo.result(timeout=5)
         assert response.status_code == 409
